@@ -1,4 +1,4 @@
-name: Verify CLI release
+name: Verify and publish CLI to next
 
 on:
   workflow_dispatch:
@@ -10,11 +10,17 @@ on:
       version:
         description: Reviewed npm version without a v prefix
         required: true
+        default: "0.9.1"
         type: string
       sha256:
         description: SHA-256 recorded independently during release review
         required: true
         type: string
+      publish_next:
+        description: Publish the verified archive to npm under next
+        required: true
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -30,12 +36,15 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      digest: ${{ steps.review.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: python3 -B -m unittest discover -s .github/scripts
       - name: Check release protections and package identity
+        id: review
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ inputs.release_id }}
@@ -43,16 +52,64 @@ jobs:
           REVIEWED_SHA256: ${{ inputs.sha256 }}
         run: python3 -B .github/scripts/verify_release.py
 
-  # Reserved for the separate npm rollout. No job requests an ID token in this draft.
   publish:
     needs: verify
-    if: ${{ false }}
+    if: inputs.publish_next && github.repository == 'VertaaUX/cli' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: npm-publish
     permissions:
       contents: read
+      actions: read
       id-token: write
     steps:
-      - name: Block publishing until the registry rollout is reviewed
-        run: exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+      - name: Recheck the release and save only the verified bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          REVIEWED_SHA256: ${{ needs.verify.outputs.digest }}
+        run: python3 -B .github/scripts/verify_release.py --save
+      - name: Publish the exact archive with npm trusted publishing
+        working-directory: ${{ runner.temp }}
+        env:
+          REVIEWED_SHA256: ${{ needs.verify.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir cli-publish
+          mv cli.tgz cli-publish/
+          cd cli-publish
+          # Keep npm from treating an ancestor directory as the project.
+          printf '%s\n' '{"private":true}' > package.json
+          test "$(npm --version)" = "11.21.3"
+          printf '%s  cli.tgz\n' "$REVIEWED_SHA256" | sha256sum --check -
+          npm publish ./cli.tgz --registry=https://registry.npmjs.org/ --access public --tag next --ignore-scripts --provenance
+
+  check_registry:
+    needs: [verify, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+      - name: Check the registry digest, tags and clean install
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          REVIEWED_SHA256: ${{ needs.verify.outputs.digest }}
+          VERTAAUX_TELEMETRY: "0"
+          DO_NOT_TRACK: "1"
+        run: python3 -B .github/scripts/check_registry.py

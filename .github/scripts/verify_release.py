@@ -1,10 +1,11 @@
 """Verify the reviewed release archive without extracting or running its contents."""
 
+import argparse
 import hashlib
 import io
 import json
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tarfile
@@ -125,7 +126,25 @@ def verify_release(release_id, version, checksum):
     require(len(data) == asset["size"], "Incomplete download")
     verify_archive(data, version, checksum)
     print(f"Verified {PACKAGE}@{version} SHA-256 {checksum}")
+    return data
+
+
+def prepare(release_id, version, checksum, destination=None):
+    data = verify_release(release_id, version, checksum)
+    if destination is not None:
+        with destination.open("xb") as output:
+            output.write(data)
+    return hashlib.sha256(data).hexdigest()
 
 
 if __name__ == "__main__":
-    verify_release(os.environ["RELEASE_ID"], os.environ["RELEASE_VERSION"], os.environ["REVIEWED_SHA256"])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--save", action="store_true")
+    args = parser.parse_args()
+    digest = prepare(
+        os.environ["RELEASE_ID"], os.environ["RELEASE_VERSION"], os.environ["REVIEWED_SHA256"],
+        Path(os.environ["RUNNER_TEMP"]) / "cli.tgz" if args.save else None,
+    )
+    if not args.save and "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print(f"digest={digest}", file=output)
